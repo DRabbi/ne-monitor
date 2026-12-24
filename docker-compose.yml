@@ -1,0 +1,33 @@
+networks:
+  default:
+    name: wx-net
+    external: true
+
+volumes:
+  ne-monitor-data:
+
+services:
+
+  ne-monitor:
+    build: .
+    container_name: ne-monitor
+    restart: unless-stopped
+    environment:
+      NTFY_URL: "https://ntfy.sh"
+      NTFY_TOPIC_POKE: "${NTFY_TOPIC_POKE}"
+      NTFY_TOPIC_CRITICAL: "${NTFY_TOPIC_CRITICAL}"
+
+      AWS_REGION: "us-east-1"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY}"
+      SNS_CRITICAL_PHONE_NUMBER: "${SNS_CRITICAL_PHONE_NUMBER}"
+      SES_SENDER: "${SES_SENDER}"
+      SES_RECIPIENT: "${SES_RECIPIENT}"
+
+      AIRNOW_API_KEY: "${AIRNOW_API_KEY}"
+
+      HEALTHCHECKS_URL: "${HEALTHCHECKS_URL:-}"
+
+      DB_PATH: "/data/monitor.db"
+    volumes:
+      - ne-monitor-data:/data
