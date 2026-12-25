@@ -155,7 +155,7 @@ LOCAL_NEWS_FEEDS = [
     },
     {
         "name": "Boston.com",
-        "url": "https://www.boston.com/tag/news/rss",
+        "url": "https://www.boston.com/feed/",
         "source_key": "news_bostoncom",
     },
     {

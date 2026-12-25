@@ -2,18 +2,28 @@ from __future__ import annotations
 """
 AirNow AQI poller — New England, multi-location.
 
-Same logic as the LA service. All three monitored zip codes are polled so we
-get local readings for East Boston (02128), downtown Boston (02116), and
-Hudson MA (01749). AQI can vary meaningfully across the region, especially
-during Canadian wildfire smoke events (which have been a real recurring
-hazard in NE in recent summers).
+NOTE: The old zip-code observation API was retired October 1, 2026.
+This poller uses the AirNow Data API (/aq/data/) with a bounding box
+query covering all three monitored locations in a single request.
 
-Standard AQI category mapping:
-  Good / Moderate                      → digest (or None — not logged)
-  Unhealthy for Sensitive Groups        → digest
-  Unhealthy or worse                    → poke
-  Hazardous                             → critical
-  Fast delta (100+ pts in lookback)     → critical (likely active fire smoke front)
+API: https://airnowapi.org/aq/data/
+  Params: startDate, endDate (UTC, YYYY-MM-DDTHH), parameters, BBOX, dataType, format, API_KEY
+  Response: [{Latitude, Longitude, UTC, Parameter, AQI, Category (1-6), Unit}, ...]
+
+Category numbers:
+  1 = Good (0-50)
+  2 = Moderate (51-100)
+  3 = Unhealthy for Sensitive Groups (101-150)
+  4 = Unhealthy (151-200)
+  5 = Very Unhealthy (201-300)
+  6 = Hazardous (301+)
+
+Tiering:
+  Good / Moderate                      → not logged
+  Unhealthy for Sensitive Groups (3)   → digest
+  Unhealthy or worse (4-5)             → poke
+  Hazardous (6)                        → critical
+  Fast delta (100+ pts/hr)             → critical (likely active fire smoke front)
 
 AirNow requires a free API key — set AIRNOW_API_KEY in the environment.
 See: https://docs.airnowapi.org/
@@ -22,6 +32,7 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime, timezone
 
 import requests
 
@@ -32,55 +43,102 @@ from store import get_last_notification, log_event, record_notification
 
 log = logging.getLogger(__name__)
 
-AIRNOW_URL = "https://www.airnowapi.org/aq/observation/zipCode/current/"
+AIRNOW_DATA_URL = "https://airnowapi.org/aq/data/"
 AIRNOW_API_KEY = os.environ.get("AIRNOW_API_KEY")
 
-CATEGORY_TIER = {
-    "Good": None,
-    "Moderate": None,
-    "Unhealthy for Sensitive Groups": "digest",
-    "Unhealthy": "poke",
-    "Very Unhealthy": "poke",
-    "Hazardous": "critical",
-}
+# Bounding box covering all three monitored locations (Boston + Hudson MA)
+# West, South, East, North — generous enough to pick up nearby monitors
+AIRNOW_BBOX = "-71.65,42.30,-70.90,42.45"
 
 FAST_DELTA_THRESHOLD = 100
 
+# Category number → (tier, label)
+CATEGORY_INFO = {
+    1: (None,      "Good"),
+    2: (None,      "Moderate"),
+    3: ("digest",  "Unhealthy for Sensitive Groups"),
+    4: ("poke",    "Unhealthy"),
+    5: ("poke",    "Very Unhealthy"),
+    6: ("critical","Hazardous"),
+}
 
-def classify(category_name: str, aqi: int, previous_aqi) -> str | None:
-    tier = CATEGORY_TIER.get(category_name, "digest")
+
+def classify(category: int, aqi: int, previous_aqi) -> str | None:
+    tier, _ = CATEGORY_INFO.get(category, ("digest", "Unknown"))
     if previous_aqi is not None and aqi - previous_aqi >= FAST_DELTA_THRESHOLD:
         return "critical"
     return tier
 
 
-def _poll_zip(zip_code: str, location_name: str):
+def _nearest_location_name(lat: float, lon: float) -> str:
+    """Return the name of the nearest monitored location to this observation."""
+    best = min(
+        LOCATIONS,
+        key=lambda loc: (loc["lat"] - lat) ** 2 + (loc["lon"] - lon) ** 2,
+    )
+    return best["name"]
+
+
+def poll_once():
     if not AIRNOW_API_KEY:
         log.warning("AIRNOW_API_KEY not set, skipping AirNow poll")
         return
 
+    now_utc = datetime.now(timezone.utc)
+    # Request last 2 hours so we always get the most recent reading
+    start_dt = now_utc.replace(minute=0, second=0, microsecond=0)
+    start_str = start_dt.strftime("%Y-%m-%dT%H")
+    end_str = now_utc.strftime("%Y-%m-%dT%H")
+    if start_str == end_str:
+        # Same hour — go back one more to ensure we get data
+        from datetime import timedelta
+        start_str = (start_dt - timedelta(hours=1)).strftime("%Y-%m-%dT%H")
+
     params = {
+        "startDate": start_str,
+        "endDate": end_str,
+        "parameters": "PM25,OZONE",
+        "BBOX": AIRNOW_BBOX,
+        "dataType": "A",          # actual observations
         "format": "application/json",
-        "zipCode": zip_code,
-        "distance": 25,
+        "verbose": 0,
+        "nowcastonly": 1,
+        "includerawconcentrations": 0,
         "API_KEY": AIRNOW_API_KEY,
     }
     try:
-        resp = requests.get(AIRNOW_URL, params=params, timeout=15)
+        resp = requests.get(AIRNOW_DATA_URL, params=params, timeout=15)
         resp.raise_for_status()
         observations = resp.json()
     except Exception:
-        log.exception("Failed to fetch AirNow data for zip %s", zip_code)
+        log.exception("Failed to fetch AirNow data")
         return
 
+    if not observations:
+        log.debug("AirNow returned no observations for BBOX %s", AIRNOW_BBOX)
+        return
+
+    # Keep only the most recent reading per (lat, lon, parameter)
+    latest: dict[tuple, dict] = {}
     for obs in observations:
-        parameter = obs.get("ParameterName")
+        key = (round(obs["Latitude"], 4), round(obs["Longitude"], 4), obs["Parameter"])
+        if key not in latest or obs["UTC"] > latest[key]["UTC"]:
+            latest[key] = obs
+
+    for obs in latest.values():
+        lat = obs["Latitude"]
+        lon = obs["Longitude"]
         aqi = obs.get("AQI")
-        category = (obs.get("Category") or {}).get("Name")
+        category = obs.get("Category")
+        parameter = obs.get("Parameter", "?")
+
         if aqi is None or category is None:
             continue
 
-        event_id = f"{zip_code}:{parameter}"
+        location_name = _nearest_location_name(lat, lon)
+        _, category_label = CATEGORY_INFO.get(category, ("digest", "Unknown"))
+
+        event_id = f"{lat:.4f},{lon:.4f}:{parameter}"
         last = get_last_notification("airnow_aqi", event_id)
         previous_aqi = None
         if last and last.get("last_value"):
@@ -95,11 +153,11 @@ def _poll_zip(zip_code: str, location_name: str):
             source="airnow_aqi",
             event_id=event_id,
             tier=tier or "digest",
-            title=f"AQI ({parameter}): {category} — {location_name}",
-            summary=f"AQI {aqi} near {location_name} ({zip_code})",
+            title=f"AQI ({parameter}): {category_label} — near {location_name}",
+            summary=f"AQI {aqi} ({parameter}) at {lat:.3f},{lon:.3f} near {location_name}",
             url="https://www.airnow.gov/",
-            lat=None,
-            lon=None,
+            lat=lat,
+            lon=lon,
             magnitude=None,
             occurred_at=time.time(),
         )
@@ -107,23 +165,18 @@ def _poll_zip(zip_code: str, location_name: str):
         if tier is None:
             continue
 
-        if last and last["last_tier"] == (tier or "digest") and last.get("last_value") == str(aqi):
+        if last and last["last_tier"] == tier and last.get("last_value") == str(aqi):
             continue
 
         if tier in ("poke", "critical"):
-            message = f"AQI {aqi} ({category}) near {location_name}"
+            message = f"AQI {aqi} ({category_label}) near {location_name}"
             notify(tier, f"Air Quality: {parameter}", message, url="https://www.airnow.gov/")
 
-        record_notification("airnow_aqi", event_id, tier or "digest", str(aqi))
-
-
-def poll_once():
-    for loc in LOCATIONS:
-        _poll_zip(loc["zip"], loc["name"])
+        record_notification("airnow_aqi", event_id, tier, str(aqi))
 
 
 def run_forever(poll_interval_seconds: int = AIRNOW_POLL_INTERVAL_SECONDS):
-    log.info("Starting AirNow poller (%d locations), interval=%ss", len(LOCATIONS), poll_interval_seconds)
+    log.info("Starting AirNow poller (bbox query), interval=%ss", poll_interval_seconds)
     while True:
         poll_once()
         time.sleep(poll_interval_seconds)
