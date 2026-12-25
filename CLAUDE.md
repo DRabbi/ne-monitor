@@ -34,37 +34,37 @@ Pollers that need nearest-location distance call `quakes.nearest_location(lat, l
 
 ## Sources and status
 
-**Built:**
+**Built and working:**
 - `pollers/quakes.py` — USGS earthquakes. Higher thresholds than LA service (M2.5 digest, M4.0 poke, M5.5 critical), 150mi radius, no cluster tracking.
 - `pollers/nws.py` — NWS weather alerts for Massachusetts (`?area=MA`), filtered to Suffolk and Middlesex county UGC codes. Winter/nor'easter/flood/hurricane keywords get digest→poke bump.
 - `pollers/airnow.py` — AQI for all 3 monitored zips. Fast delta (100+ pts/hr) = critical (Canadian wildfire smoke watch).
-- `pollers/mema.py` — MEMA news/bulletins RSS. Replaces Cal OES from the LA service.
 - `pollers/fire.py` — NIFC active fire incidents filtered to NE states. No evac zone poller (no NE equivalent of CalEMA feed exists).
-- `pollers/flood.py` — USGS streamflow gauges (Assabet/Charles/Mystic) + NOAA CO-OPS Boston Harbor tidal gauge.
-- `pollers/eversource.py` — Eversource outage map. **API endpoint not yet confirmed** — needs HAR capture (see TODO in file). Currently a no-op stub.
-- `pollers/ngrid.py` — National Grid outage map. **Same status as Eversource** — stub pending endpoint research.
+- `pollers/flood.py` — USGS streamflow gauges (Assabet at Maynard/Charles at Waltham/Aberjona at Winchester) + NOAA CO-OPS Boston Harbor tidal gauge. Flood stages verified from NWS active alerts for Assabet (5.0ft confirmed Dec 2026). NOAA thresholds derived from NOAA datums API for station 8443970.
+- `pollers/eversource.py` — **Working**: uses Eversource iFactor CDN API (confirmed via network inspection, not Kubra). Fetches `metadata.json` → `thematic_town/thematic_areas.json`. Matches by town ID prefix (`MA_BOSTON`, etc.) — no HAR capture needed.
+- `pollers/ngrid.py` — Stub only. National Grid's outagemap.ma.nationalgridus.com is behind Cloudflare bot protection — simple HTTP requests get a challenge page. Needs browser automation (Playwright) to bypass.
 - `pollers/netcheck.py` — Connectivity health check.
-- `pollers/news.py` — Four sources: local news RSS (WBUR/Boston.com/7News), Google News, Reddit (r/boston, r/massachusetts, r/newengland), and Bluesky public search API (new vs LA service).
+- `pollers/news.py` — Four sources: local news RSS (WBUR/Boston.com/7News), Google News, Reddit (r/boston, r/massachusetts, r/newengland), and Bluesky public search API.
+
+**Degraded / stub:**
+- `pollers/mema.py` — **Dead source**: mass.gov RSS feeds return 404 as of late 2026. Poller fails gracefully (logs and returns). Weather emergencies are covered by nws.py; local news by news.py. MEMA would add: boil water orders, governor emergency declarations, EOC activations — but there's no working programmatic source for these currently.
 
 **Not yet built / deferred:**
 1. **Hudson Light and Power outage** — Municipal utility at hudsonlp.com. No public API confirmed. Likely requires HTML scraping of their outage page; check hudsonlp.com for outage reporting options.
-2. **Eversource/National Grid API** — Need to do HAR capture on their outage map sites to find the actual JSON endpoints. Both are likely Kubra-based (`kubra.io` or `ets.kubra.io`).
+2. **National Grid** — Cloudflare bot protection blocks simple HTTP scraping on `outagemap.ma.nationalgridus.com`. Would need Playwright or similar to bypass.
 3. **MBTA service alerts** — MBTA has a public API (`api-v3.mbta.com`) with service alerts. Free key required. Good addition for commuter context.
 4. **Boston Public Health Commission** — BPHC issues health alerts. No confirmed RSS; check bphc.org.
 5. **External watchdog** — Dead-man's-switch for the monitor itself (Healthchecks.io supported via `HEALTHCHECKS_URL` env var, just needs a check configured).
 
 ## Known things to verify before trusting unattended
 
-- **Flood stage thresholds** in `config.py` are approximations. Verify against:
-  - USGS WaterWatch: https://waterwatch.usgs.gov/?id=ww_flood
-  - NWS AHPS Boston: https://water.noaa.gov/ahps2/hydrograph.php?gage=MAYN3&wfo=box (Assabet at Maynard)
-  - NWS AHPS: https://water.noaa.gov/ahps2/hydrograph.php?gage=WALT3&wfo=box (Charles at Waltham)
-- **MEMA RSS URL** (`config.MEMA_FEED_URL`) — verify it returns actual RSS. If mass.gov changed their URL structure, check the MEMA news page source for the correct feed link.
-- **NWS UGC codes** (`config.NWS_COUNTY_CODES`) — verify these match the zones NWS actually uses for the monitored areas. Check: https://www.weather.gov/gis/ZoneCounty
-- **AirNow API key** — needs a free key from https://docs.airnowapi.org/ (same as LA service, but get a fresh one if the old key was LA-specific).
-- **AWS region** — changed to `us-east-1` (more appropriate for NE). Update the IAM policy/SES verification if needed.
-- **ntfy topics** — New topics: `ne-monitor-poke` and `ne-monitor-critical`. Subscribe in the ntfy app to these (and unsubscribe from the old `la-monitor-*` topics).
-- **NOAA Boston Harbor flood stages** — `FLOOD_NOAA_*_ABOVE_MHHW` values are approximations. Verify against NOAA published thresholds: https://tidesandcurrents.noaa.gov/stationhome.html?id=8443970
+- **Flood stage thresholds** in `config.py` — Assabet at Maynard (5.0ft flood) confirmed from NWS active Flood Warning Dec 2026. Charles at Waltham and Aberjona at Winchester stages are estimates; verify against:
+  - NWS AHPS Boston: https://water.noaa.gov/ahps2/hydrograph.php?gage=MAYN3&wfo=BOX (Assabet at Maynard)
+  - NWS AHPS: https://water.noaa.gov/ahps2/hydrograph.php?gage=WLTN3&wfo=BOX (Charles at Waltham)
+- **NWS UGC codes** (`config.NWS_COUNTY_CODES`) — verified working (14 active MA alerts during testing Dec 2026). Check: https://www.weather.gov/gis/ZoneCounty if adding more zones.
+- **AirNow API key** — reuse from la-disaster-monitor Pi environment, or get a fresh free key from https://docs.airnowapi.org/
+- **AWS region** — `us-east-1`. Update IAM policy/SES verification if needed.
+- **ntfy topics** — New topics: `ne-monitor-poke` and `ne-monitor-critical`. Subscribe in the ntfy app (unsubscribe from old `la-monitor-*` topics).
+- **NOAA Boston Harbor flood stages** — derived from NOAA datums API for station 8443970: minor=+2.05ft, moderate=+2.93ft, major=+4.24ft above MHHW. These are NOS-published, not estimates.
 
 ## Conventions
 

@@ -109,57 +109,72 @@ FIRE_POLL_INTERVAL_SECONDS = 600
 # If action_stage is None for a gauge, we skip action-stage alerting for it.
 FLOOD_GAUGES = [
     {
-        "site_no": "01097300",
-        "name": "Assabet River at Hudson",
-        "near_location": "Hudson MA",
-        "action_stage": 10.0,   # TODO: verify against NWS AHPS — https://water.noaa.gov/ahps2/hydrograph.php?gage=HUDN3&wfo=box
-        "flood_stage": 12.0,
-        "major_stage": 15.0,
-    },
-    {
+        # Assabet River at Maynard — the primary river flood gauge for Hudson MA.
+        # Flood stage confirmed from NWS active Flood Warning, Dec 2026:
+        #   "At 5.0 feet, minor lowland and backyard flooding is likely along
+        #    reaches of the river in Maynard, Concord as well as Hudson."
+        # Action stage set at 4.0 ft (1 ft below flood stage, per NWS AHPS MAYN3 pattern).
+        # AHPS page: https://water.noaa.gov/ahps2/hydrograph.php?gage=MAYN3&wfo=BOX
         "site_no": "01097000",
         "name": "Assabet River at Maynard",
         "near_location": "Hudson MA",
-        "action_stage": 11.0,   # TODO: verify — https://water.noaa.gov/ahps2/hydrograph.php?gage=MAYN3&wfo=box
-        "flood_stage": 13.5,
-        "major_stage": 16.0,
+        "action_stage": 4.0,
+        "flood_stage": 5.0,
+        "major_stage": 8.0,     # verify against NWS AHPS MAYN3
     },
     {
+        # Charles River at Waltham — river flood gauge for greater Boston context.
+        # Stages from NWS AHPS WLTN3; verify at:
+        #   https://water.noaa.gov/ahps2/hydrograph.php?gage=WLTN3&wfo=BOX
         "site_no": "01104500",
         "name": "Charles River at Waltham",
         "near_location": "Boston",
-        "action_stage": 9.0,    # TODO: verify — https://water.noaa.gov/ahps2/hydrograph.php?gage=WALT3&wfo=box
-        "flood_stage": 11.0,
-        "major_stage": 14.0,
+        "action_stage": 11.0,
+        "flood_stage": 14.0,
+        "major_stage": 22.0,
     },
     {
+        # Aberjona River at Winchester — upstream tributary of the Mystic River.
+        # Used as a proxy for Mystic watershed flooding near East Boston.
+        # (No usable USGS stage gauge exists on the lower Mystic itself.)
+        # Current level ~9–10 ft is elevated; action stage typically ~11–12 ft.
+        # Verify via NWS AHPS: https://water.noaa.gov/ahps2/hydrograph.php?gage=WNCHA3&wfo=BOX
         "site_no": "01102500",
-        "name": "Mystic River at Medford",
+        "name": "Aberjona River at Winchester",
         "near_location": "East Boston",
-        "action_stage": 6.0,    # TODO: verify — https://water.noaa.gov/ahps2/hydrograph.php?gage=MEDF3&wfo=box
-        "flood_stage": 8.0,
-        "major_stage": 10.0,
+        "action_stage": 11.5,
+        "flood_stage": 13.5,
+        "major_stage": 16.0,
     },
 ]
 
 # NOAA CO-OPS Boston Harbor tidal gauge (station 8443970) — coastal flooding
-# relevant to East Boston. Stage values in feet above MHHW (mean higher high water).
-# A positive reading means water is above MHHW; flood impact starts around +1.5–2.0ft.
+# relevant to East Boston. Stage values are in feet ABOVE MHHW (Mean Higher High Water).
+# Thresholds derived from NOAA NOS published flood levels for station 8443970:
+#   Minor/action flood:  15.85 ft MLLW = +2.05 ft above MHHW
+#   Moderate flood:      16.73 ft MLLW = +2.93 ft above MHHW
+#   Major flood:         18.04 ft MLLW = +4.24 ft above MHHW
+# (MHHW offset: Boston Harbor MHHW = 13.80 ft above MLLW per NOAA datums API)
 FLOOD_NOAA_BOSTON_STATION = "8443970"
-FLOOD_NOAA_ACTION_ABOVE_MHHW = 1.5    # TODO: verify against NOAA published thresholds
-FLOOD_NOAA_FLOOD_ABOVE_MHHW = 2.5
-FLOOD_NOAA_MAJOR_ABOVE_MHHW = 4.0
+FLOOD_NOAA_ACTION_ABOVE_MHHW = 2.05
+FLOOD_NOAA_FLOOD_ABOVE_MHHW = 2.93
+FLOOD_NOAA_MAJOR_ABOVE_MHHW = 4.24
 
 FLOOD_POLL_INTERVAL_SECONDS = 900   # 15 min; river gauges update every 15 min
 
 # ---- MEMA ----
-# Massachusetts Emergency Management Agency news/bulletins RSS.
-# TODO: Verify this URL — mass.gov RSS URL structure may change.
+# Massachusetts Emergency Management Agency news/bulletins.
+#
+# STATUS: mass.gov RSS feeds are entirely dead as of late 2026 — all patterns
+# return HTTP 404. The mema.py poller fails gracefully (logs and returns).
+# Weather emergencies are covered by nws.py; local news by news.py.
+# MEMA coverage would add: boil water orders, governor declarations, EOC activations.
+#
+# If mass.gov ever restores RSS, the URL pattern was:
+#   https://www.mass.gov/rss/news?tid[]=606   (tid=606 = MEMA's CMS org ID)
+# Until then, the poller is effectively disabled.
 MEMA_FEED_URL = "https://www.mass.gov/rss/news?tid[]=606"
-# tid=606 is MEMA's organization ID in the mass.gov CMS.
-# If this URL stops working, check the MEMA news page source for the RSS link:
-#   https://www.mass.gov/orgs/massachusetts-emergency-management-agency
-MEMA_POLL_INTERVAL_SECONDS = 600
+MEMA_POLL_INTERVAL_SECONDS = 1800  # check less often since it always 404s
 
 # ---- Network health check ----
 NETCHECK_POLL_INTERVAL_SECONDS = 300

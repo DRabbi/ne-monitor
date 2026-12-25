@@ -2,29 +2,38 @@ from __future__ import annotations
 """
 Eversource power outage poller.
 
-Eversource is the primary electric utility for eastern Massachusetts, including
-East Boston and Boston/Emerson College.
+Eversource serves eastern Massachusetts including East Boston and the
+Emerson College / Back Bay area. Their outage map (outagemap.eversource.com)
+uses a custom CDN-backed API (not Kubra) with town-level outage aggregates.
 
-Their outage map (outagemap.eversource.com) is powered by Kubra Storm Center.
-The Kubra pattern:
-  1. Call the "currentState" endpoint to get the CDN path for current data.
-  2. Fetch cluster_areas.json from that CDN path — individual outage clusters
-     with centroid lat/lon, customers affected, and estimated restoration time.
+API pattern (confirmed via network inspection):
+  1. GET metadata.json  → returns the current timestamped data directory
+  2. GET {directory}/thematic_town/thematic_areas.json
+     → list of MA/CT towns with outage counts and polyline-encoded centroids
 
-Both endpoints require no authentication and are publicly accessible.
+Town schema:
+  {
+    "id": "MA_BOSTON",        # state_TOWNNAME
+    "title": "BOSTON",
+    "desc": {
+      "n_out": 5,             # number of outage incidents
+      "cust_a": {"val": 42, "masked": false},  # customers affected (may be masked at low counts)
+      "etr": "12/25 5:00 PM"  # estimated time of restoration (empty string if unknown)
+    },
+    "geom": {"p": ["<polyline>"], "a": ["<polyline polygon>"]}
+  }
 
-TODO: Confirm the exact Kubra instance UUID by doing a HAR capture:
-  1. Open Chrome DevTools > Network tab, filter by "kubra"
-  2. Load https://outagemap.eversource.com
-  3. Find the first XHR to kubra.io — it will be the currentState endpoint.
-     Copy the full URL to get the instance and view UUIDs.
-  Then set KUBRA_INSTANCE_ID and KUBRA_VIEW_ID below.
+Tiering strategy:
+  - PRIMARY towns (directly serve our monitored locations):
+      Poke if cust_a.val >= EVERSOURCE_POKE_MIN_CUSTOMERS
+      Digest always (even small outages are contextually useful)
+  - ADJACENT towns (near our locations):
+      Digest only
+  - All other towns: skip
 
-Tiering:
-  Within EVERSOURCE_LOCATION_RADIUS_MILES of any monitored location
-    AND >= EVERSOURCE_POKE_MIN_CUSTOMERS customers    → poke
-  Within EVERSOURCE_AREA_RADIUS_MILES of any location → digest
-  Beyond area radius                                   → skip
+Primary towns:
+  East Boston + Emerson College → BOSTON, REVERE, CHELSEA, EVERETT (all in/adjacent to our monitored zip)
+Hudson MA is served by Hudson Light and Power (HLP), not Eversource.
 """
 import logging
 import sys
@@ -40,112 +49,117 @@ from config import (
     UTILITY_POLL_INTERVAL_SECONDS,
 )
 from notify import notify
-from pollers.quakes import nearest_location
 from store import get_last_notification, is_event_logged, log_event, record_notification
 
 log = logging.getLogger(__name__)
 
-# TODO: set these after HAR capture of outagemap.eversource.com
-KUBRA_INSTANCE_ID = None   # e.g. "2ed73631-a66b-4b6c-aa2a-1f789e6d9e21"
-KUBRA_VIEW_ID = None       # e.g. "8ed4b3f0-..."
-
-KUBRA_STATE_URL_TEMPLATE = (
-    "https://kubra.io/stormcenter/api/v1/stormcenters/{instance_id}"
-    "/views/{view_id}/currentState"
+EVERSOURCE_METADATA_URL = (
+    "https://outagemap.eversource.com/resources/data/external"
+    "/interval_generation_data/metadata.json"
 )
+EVERSOURCE_TOWN_URL_TEMPLATE = (
+    "https://outagemap.eversource.com/resources/data/external"
+    "/interval_generation_data/{directory}/thematic_town/thematic_areas.json"
+)
+EVERSOURCE_MAP_URL = "https://outagemap.eversource.com/"
 
 HEADERS = {
-    "User-Agent": "(ne-monitor, personal use, contact: djrabin@gmail.com)",
+    "User-Agent": "Mozilla/5.0 (compatible; ne-monitor; personal use; djrabin@gmail.com)",
     "Referer": "https://outagemap.eversource.com/",
 }
 
-OUTAGE_MAP_URL = "https://outagemap.eversource.com/"
+# Towns to actively monitor. Poke-eligible if customers >= threshold.
+# These cover East Boston (02128) and Emerson College / Back Bay (02116).
+PRIMARY_MA_TOWNS = {
+    "MA_BOSTON",
+    "MA_REVERE",
+    "MA_CHELSEA",
+    "MA_EVERETT",
+    "MA_WINTHROP",
+}
+
+# Adjacent towns — digest-only context (significant outages nearby).
+ADJACENT_MA_TOWNS = {
+    "MA_CAMBRIDGE",
+    "MA_SOMERVILLE",
+    "MA_MEDFORD",
+    "MA_MALDEN",
+    "MA_QUINCY",
+    "MA_BROOKLINE",
+    "MA_NEWTON",
+    "MA_WALTHAM",
+    "MA_ARLINGTON",
+}
 
 
-def _get_cluster_data_url() -> str | None:
-    """
-    Calls the Kubra currentState endpoint to get the CDN URL for cluster data.
-    Returns the cluster_areas.json URL, or None on failure.
-    """
-    url = KUBRA_STATE_URL_TEMPLATE.format(
-        instance_id=KUBRA_INSTANCE_ID,
-        view_id=KUBRA_VIEW_ID,
-    )
+def _get_current_directory() -> str | None:
+    """Fetch the current interval directory name from metadata.json."""
+    try:
+        resp = requests.get(EVERSOURCE_METADATA_URL, headers=HEADERS, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("directory")
+    except Exception:
+        log.exception("Failed to fetch Eversource metadata")
+        return None
+
+
+def _fetch_town_data(directory: str) -> list[dict]:
+    """Fetch the current town-level outage data."""
+    url = EVERSOURCE_TOWN_URL_TEMPLATE.format(directory=directory)
     try:
         resp = requests.get(url, headers=HEADERS, timeout=15)
         resp.raise_for_status()
         data = resp.json()
+        return data.get("file_data", [])
     except Exception:
-        log.exception("Failed to fetch Kubra currentState for Eversource")
-        return None
-
-    # Navigate to the interval_generation_data CDN prefix
-    # Schema: data.interval_generation_data → CDN path prefix
-    try:
-        cdn_prefix = data["data"]["interval_generation_data"]
-    except (KeyError, TypeError):
-        log.warning("Unexpected Kubra currentState response schema: %s", list(data.keys()))
-        return None
-
-    return f"{cdn_prefix.rstrip('/')}/public/cluster-1/cluster_areas.json"
-
-
-def classify(distance_miles: float, customers: int) -> str | None:
-    if distance_miles <= EVERSOURCE_LOCATION_RADIUS_MILES and customers >= EVERSOURCE_POKE_MIN_CUSTOMERS:
-        return "poke"
-    if distance_miles <= EVERSOURCE_AREA_RADIUS_MILES:
-        return "digest"
-    return None
+        log.exception("Failed to fetch Eversource town data from %s", url)
+        return []
 
 
 def poll_once():
-    if KUBRA_INSTANCE_ID is None or KUBRA_VIEW_ID is None:
-        log.debug(
-            "Eversource Kubra UUIDs not configured — "
-            "do a HAR capture of outagemap.eversource.com and set "
-            "KUBRA_INSTANCE_ID and KUBRA_VIEW_ID in pollers/eversource.py"
-        )
+    directory = _get_current_directory()
+    if not directory:
         return
 
-    cluster_url = _get_cluster_data_url()
-    if not cluster_url:
+    towns = _fetch_town_data(directory)
+    if not towns:
+        log.debug("Eversource town data returned no entries for directory %s", directory)
         return
 
-    try:
-        resp = requests.get(cluster_url, headers=HEADERS, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception:
-        log.exception("Failed to fetch Eversource cluster data from %s", cluster_url)
-        return
+    for town in towns:
+        town_id = town.get("id", "")
+        if not town_id.startswith("MA_"):
+            continue  # skip Connecticut towns — not in our monitoring area
 
-    # cluster_areas.json schema (Kubra standard):
-    # List of outage cluster objects, each with:
-    #   latitude, longitude, customersAffected, etr, etrType, clusterID
-    clusters = data if isinstance(data, list) else data.get("outages", [])
-
-    for cluster in clusters:
-        lat = cluster.get("latitude")
-        lon = cluster.get("longitude")
-        if lat is None or lon is None:
+        is_primary = town_id in PRIMARY_MA_TOWNS
+        is_adjacent = town_id in ADJACENT_MA_TOWNS
+        if not is_primary and not is_adjacent:
             continue
 
-        customers = int(cluster.get("customersAffected") or 0)
-        cluster_id = cluster.get("clusterID") or cluster.get("id") or f"{lat:.4f},{lon:.4f}"
-        etr = cluster.get("etr") or "Unknown ETR"
-        etr_type = cluster.get("etrType") or ""
-
-        loc, distance = nearest_location(lat, lon)
-        tier = classify(distance, customers)
-        if tier is None:
+        desc = town.get("desc", {})
+        n_out = int(desc.get("n_out") or 0)
+        if n_out == 0:
             continue
 
-        event_id = f"eversource:{cluster_id}"
-        title = f"Eversource Outage near {loc['name']}"
+        cust_info = desc.get("cust_a", {})
+        customers = int(cust_info.get("val") or 0)
+        masked = cust_info.get("masked", False)
+        etr = desc.get("etr", "") or "unknown"
+        town_name = town.get("title", town_id.replace("MA_", "").title())
+
+        # Determine tier
+        if is_primary and (masked or customers >= EVERSOURCE_POKE_MIN_CUSTOMERS):
+            tier = "poke"
+        else:
+            tier = "digest"
+
+        event_id = f"eversource:{town_id}"
+        customers_str = f"{customers:,}" if not masked else f"~{customers:,} (masked)"
+        title = f"Eversource Outage: {town_name.title()}, MA"
         summary = (
-            f"{customers:,} customers, ETR: {etr}"
-            + (f" ({etr_type})" if etr_type else "")
-            + f", {distance:.1f}mi from {loc['name']}"
+            f"{n_out} outage(s), {customers_str} customers affected"
+            + (f", ETR: {etr}" if etr != "unknown" else "")
         )
 
         if not is_event_logged("eversource_outage", event_id):
@@ -155,9 +169,9 @@ def poll_once():
                 tier=tier,
                 title=title,
                 summary=summary,
-                url=OUTAGE_MAP_URL,
-                lat=lat,
-                lon=lon,
+                url=EVERSOURCE_MAP_URL,
+                lat=None,
+                lon=None,
                 magnitude=None,
                 occurred_at=time.time(),
             )
@@ -165,13 +179,16 @@ def poll_once():
         if tier != "poke":
             continue
 
-        value_signature = f"customers={customers}:etr={etr}"
+        # Re-notify only when customer count changes meaningfully (25+ customer delta)
+        value_signature = f"n_out={n_out}:cust={round(customers / 25) * 25}:etr={etr}"
         last = get_last_notification("eversource_outage", event_id)
-        if last and last["last_tier"] == tier and last["last_value"] == value_signature:
+        if last and last["last_value"] == value_signature:
             continue
 
-        message = f"{loc['name']} area: {customers:,} customers, ETR {etr}"
-        notify(tier, title, message, url=OUTAGE_MAP_URL)
+        message = f"{town_name.title()}, MA: {n_out} outage(s), {customers_str} customers"
+        if etr != "unknown":
+            message += f", ETR {etr}"
+        notify(tier, title, message, url=EVERSOURCE_MAP_URL)
         record_notification("eversource_outage", event_id, tier, value_signature)
 
 
