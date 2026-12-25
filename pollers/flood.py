@@ -213,7 +213,7 @@ def poll_noaa_coastal():
         "station": FLOOD_NOAA_BOSTON_STATION,
         "product": "water_level",
         "datum": "MHHW",           # stage relative to Mean Higher High Water
-        "time_zone": "LST/LDT",
+        "time_zone": "lst_ldt",
         "units": "english",        # feet
         "format": "json",
         "range": 2,                # last 2 hours of 6-min readings

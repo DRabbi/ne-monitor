@@ -332,6 +332,7 @@ def _classify_gnews(title: str, description: str, query: str) -> str | None:
 
 def poll_gnews():
     for query in GNEWS_QUERIES:
+        time.sleep(3)  # Google News rate limit: space out queries to avoid 429
         url = _gnews_url(query)
         try:
             resp = requests.get(url, headers=HEADERS, timeout=15)
@@ -529,7 +530,7 @@ def poll_reddit():
 # Used as an early-warning social signal for trending local incidents.
 # Always digest-only — unverified user content.
 
-BSKY_SEARCH_URL = "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts"
+BSKY_SEARCH_URL = "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts"
 
 BSKY_QUERIES = [
     "east boston flooding",
