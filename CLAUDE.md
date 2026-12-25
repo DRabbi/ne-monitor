@@ -66,6 +66,38 @@ Pollers that need nearest-location distance call `quakes.nearest_location(lat, l
 - **ntfy topics** — New topics: `ne-monitor-poke` and `ne-monitor-critical`. Subscribe in the ntfy app (unsubscribe from old `la-monitor-*` topics).
 - **NOAA Boston Harbor flood stages** — derived from NOAA datums API for station 8443970: minor=+2.05ft, moderate=+2.93ft, major=+4.24ft above MHHW. These are NOS-published, not estimates.
 
+## Cron jobs (Pi — user: rabbi)
+
+Two daily jobs run against the running container. Add with `crontab -e`:
+
+```
+# NE Monitor — daily heartbeat + digest at 9:00 AM ET (13:00 UTC)
+0 13 * * * docker exec ne-monitor python /app/heartbeat.py >> /home/rabbi/ne-monitor-heartbeat.log 2>&1
+0 13 * * * docker exec ne-monitor python /app/digest.py >> /home/rabbi/ne-monitor-digest.log 2>&1
+```
+
+- **heartbeat.py** — sends a poke ntfy notification with the 24hr event count. If this stops arriving at 9am, the Pi or container is down.
+- **digest.py** — sends a plain-text email via AWS SES to `SES_RECIPIENT` summarizing all logged events since the last run.
+
+Both run at the same minute; they're fast enough that there's no conflict.
+
+## ntfy subscriptions
+
+Topics (on ntfy.sh cloud):
+- `ne-monitor-poke` — immediate attention items (flood warnings, power outages, bad air quality, breaking local news)
+- `ne-monitor-critical` — urgent/actionable (major flooding, hazardous AQI, M5.5+ quake, significant fire)
+
+**iOS/Android ntfy app:**
+1. Open ntfy app → tap **+** (Subscribe to topic)
+2. Server: `https://ntfy.sh` (default)
+3. Topic: `ne-monitor-poke` → Subscribe
+4. Repeat for `ne-monitor-critical`
+5. For critical: tap the topic → ⚙ Settings → set notification sound to something distinct
+
+**Web:** ntfy.sh/ne-monitor-poke and ntfy.sh/ne-monitor-critical (browser push, no account needed)
+
+Topics are unguessable enough for personal use but not secret — don't use them for sensitive content.
+
 ## Conventions
 
 Same as LA service:
