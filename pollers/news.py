@@ -13,11 +13,9 @@ Four sources, ordered roughly by signal quality:
    Keyword-filtered searches for Boston/NE area emergency topics.
    Poke-eligible if article has both a proximity term AND an emergency keyword.
 
-3. Reddit (r/boston, r/massachusetts, r/newengland)
-   User-generated content — fast but unverified. Always digest-only.
-   Good for early signal on local incidents before news orgs publish.
+3. Reddit — DISABLED (blocked all public RSS/API access in 2026, requires OAuth)
 
-4. Bluesky (public search API, no auth required)
+4. Bluesky (api.bsky.app search, no auth required)
    Real-time social signal. The AT Protocol public search endpoint returns
    recent posts matching a query. Fast, broad coverage, but noisy.
    Always digest-only. Useful for trending local incidents.
@@ -406,123 +404,22 @@ def poll_gnews():
 
 
 # ---------------------------------------------------------------------------
-# Reddit
+# Reddit — DISABLED
 # ---------------------------------------------------------------------------
-
-REDDIT_SUBREDDITS = ["boston", "massachusetts", "newengland"]
-
-REDDIT_KEYWORDS = EMERGENCY_KEYWORDS + (
-    "storm",
-    "outage",
-    "mbta",
-    "charlie card",
-    "road closed",
-    "bridge closed",
-    "downed tree",
-    "downed wire",
-    "snow emergency",
-    "parking ban",
-    "emerson",
-    "eversource",
-    "national grid",
-)
-
-REDDIT_PROXIMITY = (
-    "east boston",
-    "eastie",
-    "boston",
-    "back bay",
-    "cambridge",
-    "somerville",
-    "charlestown",
-    "south boston",
-    "southie",
-    "dorchester",
-    "roxbury",
-    "revere",
-    "chelsea",
-    "everett",
-    "medford",
-    "hudson",
-    "framingham",
-    "natick",
-    "marlborough",
-    "metrowest",
-    "worcester",
-)
-
+# Reddit blocked all public RSS and JSON API access in 2026 (HTTP 403/429).
+# Official API requires OAuth app credentials. Removed to avoid log spam.
+# Bluesky covers the social signal use case instead.
 
 def poll_reddit():
-    for sub in REDDIT_SUBREDDITS:
-        url = f"https://www.reddit.com/r/{sub}/new.rss?limit=25"
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            resp.raise_for_status()
-        except Exception:
-            log.exception("Failed to fetch Reddit r/%s RSS", sub)
-            continue
-
-        try:
-            ns = {"atom": "http://www.w3.org/2005/Atom"}
-            root = ET.fromstring(resp.text)
-            entries = root.findall("atom:entry", ns)
-        except ET.ParseError:
-            log.exception("Failed to parse Reddit r/%s RSS", sub)
-            continue
-
-        for entry in entries:
-            def _atext(tag):
-                el = entry.find(f"atom:{tag}", ns)
-                return (el.text or "").strip() if el is not None else ""
-
-            post_id = _atext("id")
-            title = _atext("title")
-            content = re.sub(r"<[^>]+>", " ", _atext("content"))
-            link_el = entry.find("atom:link", ns)
-            post_url = link_el.get("href", "") if link_el is not None else ""
-
-            pub_str = _atext("published") or _atext("updated")
-            try:
-                from datetime import datetime, timezone
-                pub_epoch = datetime.fromisoformat(pub_str.replace("Z", "+00:00")).timestamp()
-            except Exception:
-                pub_epoch = time.time()
-
-            if time.time() - pub_epoch > 7200:   # only last 2 hours
-                continue
-
-            text = (title + " " + content).lower()
-
-            if not any(kw in text for kw in REDDIT_KEYWORDS):
-                continue
-
-            # r/newengland covers a broad area; require geographic proximity
-            if sub == "newengland" and not any(kw in text for kw in REDDIT_PROXIMITY):
-                continue
-
-            if is_event_logged("news_reddit", post_id):
-                continue
-
-            log_event(
-                source="news_reddit",
-                event_id=post_id,
-                tier="digest",
-                title=f"[r/{sub}] {title}",
-                summary=content[:400],
-                url=post_url,
-                lat=None,
-                lon=None,
-                magnitude=None,
-                occurred_at=pub_epoch,
-            )
-            # Reddit is always digest — no push notifications
+    pass  # disabled — Reddit blocks unauthenticated access
 
 
 # ---------------------------------------------------------------------------
-# Bluesky (AT Protocol public search, no auth required)
+# Bluesky (AT Protocol search API, no auth required)
 # ---------------------------------------------------------------------------
 #
-# Public search endpoint: https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts
+# Endpoint: https://api.bsky.app/xrpc/app.bsky.feed.searchPosts
+# (public.api.bsky.app was retired; api.bsky.app is the current endpoint)
 # Params: q (query string), limit (1-100), sort (top|latest)
 # Returns: {"posts": [{uri, cid, author.handle, record.text, record.createdAt, ...}]}
 # Rate limit: generous for read (3000/5min per IP), no auth required.
